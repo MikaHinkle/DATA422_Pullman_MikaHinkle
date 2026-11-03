@@ -1,0 +1,967 @@
+---
+title: "Educational Attainment and Mental Health Across U.S. Counties"
+author: "Mika Hinkle"
+date: "`r Sys.Date()`"
+output:
+  bookdown::pdf_document2:
+    fig_caption: true
+    toc: true
+    toc_depth: 2
+  bookdown::html_document2:
+    fig_caption: true
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+# Set the working directory to the main project folder
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+
+# Set report-wide chunk options
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE
+)
+
+# Load packages
+library(ggplot2)
+library(usmap)
+```
+
+
+# Introduction
+
+This project looks at whether educational attainment is associated with mental health across U.S. counties. It specifically examines whether counties with higher percentages of adults holding a bachelor's degree or higher tend to have lower rates of frequent mental distress. The project focuses on associations and not causation.
+
+The education data came from [NHGIS](https://www.nhgis.org/) and used the 2018-2022 American Community Survey five-year estimates. The mental health data came from the [CDC PLACES County Data 2024 release](https://healthdata.gov/CDC/PLACES-County-Data-GIS-Friendly-Format-2024-releas/55re-k4im). Frequent mental distress refers to adults reporting that their mental health was not good for 14 or more days during the previous 30 days.
+
+The main education variable was the percentage of adults age 25 and older with a bachelor's degree or higher (`BachelorsOrHigher_Pct`). The primary mental health variable was age-adjusted frequent mental distress (`MHLTH_AdjPrev`), with crude mental distress (`MHLTH_CrudePrev`) used as a secondary measure. County population was also included in some visualizations.
+
+Each observation represents a county. The two datasets were combined using county geographic identifiers to examine relationships between education and mental health, differences across states, and geographic patterns.
+
+# Overview of Data Engineering
+
+The education and mental health datasets were cleaned and prepared in Excel Power Query before being imported into R. The education dataset contained 3,222 records, while the CDC PLACES dataset contained 3,144. County identifiers were kept as text to preserve leading zeros and allow the datasets to be matched correctly.
+
+## Importing and Checking the Data
+
+```{r load-data}
+# Import education data
+education <- read.csv(
+  "Data/processed/education_working.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  colClasses = "character"
+)
+
+# Import mental health data
+places <- read.csv(
+  "Data/processed/places_working.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  colClasses = "character"
+)
+
+# Summarize dataset dimensions
+data_overview <- data.frame(
+  Dataset = c("Education", "Mental Health"),
+  Records = c(nrow(education), nrow(places)),
+  Columns = c(ncol(education), ncol(places))
+)
+
+knitr::kable(
+  data_overview,
+  caption = "Initial Dataset Dimensions",
+  row.names = FALSE
+)
+```
+
+The county identifiers were checked for missing and duplicate values before merging.
+
+```{r identifier-checks}
+identifier_checks <- data.frame(
+  Dataset = c("Education", "Mental Health"),
+  Duplicate_IDs = c(
+    sum(duplicated(education$TL_GEO_ID)),
+    sum(duplicated(places$CountyFIPS))
+  ),
+  Missing_IDs = c(
+    sum(is.na(education$TL_GEO_ID) | education$TL_GEO_ID == ""),
+    sum(is.na(places$CountyFIPS) | places$CountyFIPS == "")
+  )
+)
+
+knitr::kable(
+  identifier_checks,
+  caption = "County Identifier Quality Checks",
+  row.names = FALSE
+)
+```
+
+## Preparing the Numerical Variables
+
+All columns were initially imported as text to preserve the county identifiers. The numerical variables needed for the analysis were then converted to numeric values.
+
+```{r convert-numeric}
+# Education variables
+education_numeric <- c(
+  "AQPKE001",
+  "AQPKE022",
+  "AQPKE023",
+  "AQPKE024",
+  "AQPKE025"
+)
+
+education[education_numeric] <- lapply(
+  education[education_numeric],
+  function(x) as.numeric(gsub(",", "", trimws(x)))
+)
+
+# Mental health variables
+places_numeric <- c(
+  "TotalPopulation",
+  "MHLTH_AdjPrev",
+  "MHLTH_CrudePrev"
+)
+
+places[places_numeric] <- lapply(
+  places[places_numeric],
+  function(x) as.numeric(gsub(",", "", trimws(x)))
+)
+```
+
+## Calculating Educational Attainment
+
+The percentage of adults age 25 and older with a bachelor's degree or higher was calculated by adding the counts for bachelor's degrees, master's degrees, professional degrees, and doctorates, then dividing by the total population age 25 and older and multiplying by 100.
+
+```{r calculate-education}
+education$BachelorsOrHigher_Pct <- with(
+  education,
+  ifelse(
+    AQPKE001 > 0,
+    (AQPKE022 + AQPKE023 + AQPKE024 + AQPKE025) /
+      AQPKE001 * 100,
+    NA_real_
+  )
+)
+```
+
+## Merging the Datasets
+
+A left outer join was used to combine the datasets based on their county identifiers. This kept all education records and added mental health information wherever a matching county was found.
+
+```{r merge-data}
+merged_data <- merge(
+  education,
+  places,
+  by.x = "TL_GEO_ID",
+  by.y = "CountyFIPS",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+# Calculate merge results
+matched <- sum(!is.na(merged_data$MHLTH_AdjPrev))
+unmatched <- sum(is.na(merged_data$MHLTH_AdjPrev))
+
+merge_summary <- data.frame(
+  Measure = c(
+    "Education Records",
+    "Mental Health Records",
+    "Merged Records",
+    "Matched Records",
+    "Unmatched Records",
+    "Match Rate (%)"
+  ),
+  Result = c(
+    nrow(education),
+    nrow(places),
+    nrow(merged_data),
+    matched,
+    unmatched,
+    round(matched / nrow(education) * 100, 2)
+  )
+)
+
+knitr::kable(
+  merge_summary,
+  caption = "County Data Merge Results",
+  row.names = FALSE
+)
+```
+
+## Investigating Unmatched Records
+
+The unmatched records were examined to identify the counties or territories that did not have corresponding mental health data.
+
+```{r unmatched-records}
+# Identify unmatched counties
+unmatched_data <- merged_data[
+  is.na(merged_data$MHLTH_AdjPrev),
+  c("TL_GEO_ID", "STATE", "COUNTY")
+]
+
+# Count unmatched records by state or territory
+state_counts <- sort(
+  table(unmatched_data$STATE),
+  decreasing = TRUE
+)
+
+# Create a properly formatted data frame
+unmatched_by_state <- data.frame(
+  State_or_Territory = names(state_counts),
+  Unmatched_Records = as.integer(state_counts)
+)
+
+# Display results
+knitr::kable(
+  unmatched_by_state,
+  caption = "Unmatched Records by State or Territory",
+  row.names = FALSE
+)
+```
+
+The join matched 3,144 of the 3,222 education records, resulting in a 97.58% match rate. All 78 unmatched records were municipios in Puerto Rico that did not have corresponding records in the CDC PLACES dataset. These records were kept in the merged dataset but had missing mental health information.
+
+## Final Analysis Dataset
+
+The missing values in the merged dataset were checked before creating the final dataset for analysis.
+
+```{r finalize-analysis-data}
+key_variables <- c(
+  "BachelorsOrHigher_Pct",
+  "TotalPopulation",
+  "MHLTH_AdjPrev",
+  "MHLTH_CrudePrev"
+)
+
+missing_check <- data.frame(
+  Variable = key_variables,
+  Missing = sapply(
+    merged_data[key_variables],
+    function(x) sum(is.na(x))
+  )
+)
+
+knitr::kable(
+  missing_check,
+  caption = "Missing Values After the Join",
+  row.names = FALSE
+)
+
+# Keep records with complete values for the analysis variables
+analysis_data <- merged_data[
+  complete.cases(merged_data[key_variables]),
+]
+
+cat("Final analysis records:", nrow(analysis_data))
+```
+
+The missing-value check showed 78 missing values for population and both mental health measures, all from the unmatched Puerto Rico records. Educational attainment had no missing values. The final analysis dataset contained 3,144 matched records with complete values for all variables used in the analysis.
+
+# Data Visualization
+
+This section uses 10 graphics to explore educational attainment and mental health across U.S. counties. The charts show the distribution of mental distress, relationships between education, population, and mental health, and differences in missing data before and after the join. They help identify patterns and give a better understanding of the datasets.
+
+```{r histogram-settings}
+# Use the original mental health data to calculate bin width
+mental_health_values <- places$MHLTH_AdjPrev
+
+# Remove missing values
+mental_health_values <- mental_health_values[
+  !is.na(mental_health_values)
+]
+
+# Calculate bin width using Scott's normal reference rule
+scott_bin_width <- (
+  3.5 * sd(mental_health_values)
+) / length(mental_health_values)^(1/3)
+
+# Create shared boundaries for both histograms
+common_breaks <- seq(
+  from = min(mental_health_values),
+  to = max(mental_health_values) + scott_bin_width,
+  by = scott_bin_width
+)
+```
+
+Both histograms use Scott's rule to determine bin width, matching the automatic setting used in the original Excel charts. I used the same bin boundaries before and after the join so the distributions could be compared fairly.
+
+```{r histogram-before, fig.cap="Distribution of age-adjusted frequent mental distress across counties before joining the education data."}
+ggplot(
+  places,
+  aes(x = MHLTH_AdjPrev)
+) +
+  geom_histogram(
+    breaks = common_breaks
+  ) +
+  labs(
+    title = "Mental Distress Before the Join",
+    x = "Age-Adjusted Frequent Mental Distress (%)",
+    y = "Number of Counties"
+  ) +
+  theme_minimal()
+```
+
+This histogram shows the distribution of age-adjusted mental distress across the 3,144 counties in the original PLACES dataset. It gives an overview of the range of values and shows where most counties fall.
+
+```{r boxplot-before, fig.cap="Boxplot showing the distribution and potential outliers of age-adjusted frequent mental distress before joining the education data."}
+ggplot(
+  places,
+  aes(x = "", y = MHLTH_AdjPrev)
+) +
+  geom_boxplot() +
+  labs(
+    title = "Mental Distress Before the Join",
+    x = NULL,
+    y = "Age-Adjusted Frequent Mental Distress (%)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+```
+
+The boxplot shows the median, middle 50% of values, and potential outliers. It provides another way to see how much mental distress varies between counties and identify unusual values.
+
+```{r histogram-after, fig.cap="Distribution of age-adjusted frequent mental distress after joining the education data. Based on 3,144 matched county records, using the same histogram bins as Figure 1."}
+# Exclude unmatched records with missing mental health values
+post_join_mental_health <- merged_data[
+  !is.na(merged_data$MHLTH_AdjPrev),
+]
+
+ggplot(
+  post_join_mental_health,
+  aes(x = MHLTH_AdjPrev)
+) +
+  geom_histogram(
+    breaks = common_breaks
+  ) +
+  labs(
+    title = "Mental Distress After the Join",
+    x = "Age-Adjusted Frequent Mental Distress (%)",
+    y = "Number of Counties"
+  ) +
+  theme_minimal()
+```
+
+The distribution was identical to the original histogram because all 3,144 counties with mental health data were successfully matched during the join. The 78 unmatched Puerto Rico records had no mental health values and were not included.
+
+```{r education-mental-health-scatterplot, fig.cap="Relationship between educational attainment and age-adjusted frequent mental distress across counties."}
+ggplot(
+  analysis_data,
+  aes(
+    x = BachelorsOrHigher_Pct,
+    y = MHLTH_AdjPrev
+  )
+) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Educational Attainment and Mental Distress Across Counties",
+    x = "Adults with Bachelor's Degree or Higher (%)",
+    y = "Age-Adjusted Frequent Mental Distress (%)",
+  ) +
+  theme_minimal()
+```
+
+This scatterplot shows the negative relationship between educational attainment and mental distress across counties. It makes the overall pattern easier to see and helps identify counties that differ from the general trend.
+
+```{r population-mental-health-scatterplot, fig.cap="Relationship between county population and age-adjusted frequent mental distress, using a logarithmic population scale."}
+ggplot(
+  analysis_data,
+  aes(
+    x = TotalPopulation,
+    y = MHLTH_AdjPrev
+  )
+) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = TRUE) +
+  scale_x_log10(labels = scales::comma) +
+  labs(
+    title = "County Population and Mental Distress",
+    x = "Total County Population (Log Scale)",
+    y = "Age-Adjusted Frequent Mental Distress (%)"
+  ) +
+  theme_minimal()
+```
+
+This scatterplot compares county population with age-adjusted mental distress using a logarithmic scale. The scale spreads the counties out more evenly, making the general pattern easier to see. The trendline shows a slight negative relationship, which suggests that larger counties tend to have somewhat lower mental distress rates.
+
+```{r education-crude-scatterplot, fig.cap="Relationship between educational attainment and crude frequent mental distress across counties."}
+ggplot(
+  analysis_data,
+  aes(
+    x = BachelorsOrHigher_Pct,
+    y = MHLTH_CrudePrev
+  )
+) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Educational Attainment and Crude Mental Distress",
+    x = "Adults with Bachelor's Degree or Higher (%)",
+    y = "Crude Frequent Mental Distress (%)"
+  ) +
+  theme_minimal()
+```
+
+This scatterplot showed a negative relationship between educational attainment and crude mental distress. Comparing it with the age-adjusted scatterplot helps show whether the same general pattern appears when using crude prevalence instead.
+
+```{r bubble-chart, fig.width=10, fig.height=7, fig.cap="Relationship between educational attainment and age-adjusted mental distress, with bubble size representing county population."}
+ggplot(
+  analysis_data,
+  aes(
+    x = BachelorsOrHigher_Pct,
+    y = MHLTH_AdjPrev,
+    size = TotalPopulation
+  )
+) +
+  geom_point(alpha = 0.45) +
+  scale_size_area(
+    max_size = 12,
+    breaks = c(10000, 100000, 1000000, 5000000),
+    labels = scales::comma,
+    name = "County Population"
+  ) +
+  labs(
+    title = "Education, Mental Distress, and County Population",
+    x = "Adults with Bachelor's Degree or Higher (%)",
+    y = "Age-Adjusted Frequent Mental Distress (%)"
+  ) +
+  theme_minimal()
+```
+
+The bubble chart combines education, mental distress, and county population in one graphic. Larger counties generally appeared toward the higher end of educational attainment, although there was overlap between counties of different sizes. The negative relationship was still visible, with a steeper pattern among smaller counties and a flatter pattern among larger counties. This chart helped show how population size fits into the relationship between education and mental health.
+
+```{r three-state-scatterplot, fig.width=10, fig.height=7, fig.cap="Relationship between educational attainment and age-adjusted mental distress across counties in New Jersey, South Dakota, and West Virginia."}
+# Choose 3 states to compare
+selected_states <- c(
+  "New Jersey",
+  "South Dakota",
+  "West Virginia"
+)
+# I chose these 3 states due to how they showed up in the top or bottom ranks of the measures, and also have potentially interesting differences
+
+# Filter the analysis data
+state_plot_data <- subset(
+  analysis_data,
+  STATE %in% selected_states
+)
+
+# Set the order of the state groups
+state_plot_data$STATE <- factor(
+  state_plot_data$STATE,
+  levels = selected_states
+)
+
+# Create the comparison scatterplot
+ggplot(
+  state_plot_data,
+  aes(
+    x = BachelorsOrHigher_Pct,
+    y = MHLTH_AdjPrev,
+    color = STATE
+  )
+) +
+  geom_point(alpha = 0.7, size = 2) +
+  geom_smooth(
+    aes(group = STATE),
+    method = "lm",
+    se = FALSE
+  ) +
+  labs(
+    title = "Education and Mental Distress Across Selected States",
+    x = "Adults with Bachelor's Degree or Higher (%)",
+    y = "Age-Adjusted Frequent Mental Distress (%)",
+    color = "State"
+  ) +
+  theme_minimal()
+```
+
+The three-state scatterplot showed that the relationship between educational attainment and mental distress varied across New Jersey, South Dakota, and West Virginia. South Dakota and West Virginia had relatively similar downward slopes, but West Virginia had noticeably higher mental distress rates overall. New Jersey had a less steep downward slope and generally higher educational attainment, with less variation in mental distress. These differences suggest that the relationship between education and mental health differs between states. Comparing individual states provided more detail about geographic differences that were not as noticeable in the overall scatterplot.
+
+```{r missing-values-chart, fig.cap="Number of missing values in key analysis variables after joining the education and mental health datasets."}
+# Calculate missing values in the merged dataset
+missing_values <- data.frame(
+  Variable = c(
+    "Bachelor's Degree or Higher",
+    "Total Population",
+    "Age-Adjusted Mental Distress",
+    "Crude Mental Distress"
+  ),
+  Missing = c(
+    sum(is.na(merged_data$BachelorsOrHigher_Pct)),
+    sum(is.na(merged_data$TotalPopulation)),
+    sum(is.na(merged_data$MHLTH_AdjPrev)),
+    sum(is.na(merged_data$MHLTH_CrudePrev))
+  )
+)
+
+# Create missing-value chart
+ggplot(
+  missing_values,
+  aes(
+    x = reorder(Variable, Missing),
+    y = Missing
+  )
+) +
+  geom_col() +
+  geom_text(
+    aes(label = Missing),
+    hjust = -0.3
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Missing Values in Analysis Variables",
+    x = "Variable",
+    y = "Number of Missing Values"
+  ) +
+  theme_minimal()
+```
+
+This chart shows the missing values in the main analysis variables after the join. Educational attainment had no missing values, while population and both mental health measures each had 78. All 78 missing records were from Puerto Rico municipios that did not have matching CDC PLACES data.
+
+```{r match-comparison-chart, fig.cap="Comparison of matched and unmatched county records after joining the education and mental health datasets."}
+# Calculate matched and unmatched records
+matched_count <- sum(!is.na(merged_data$MHLTH_AdjPrev))
+unmatched_count <- sum(is.na(merged_data$MHLTH_AdjPrev))
+
+# Create comparison dataset
+match_data <- data.frame(
+  Status = c("Matched", "Unmatched"),
+  Count = c(matched_count, unmatched_count)
+)
+
+# Calculate percentages
+match_data$Percentage <- round(
+  match_data$Count / nrow(education) * 100,
+  2
+)
+
+# Create comparison chart
+ggplot(
+  match_data,
+  aes(
+    x = Status,
+    y = Count
+  )
+) +
+  geom_col() +
+  geom_text(
+    aes(
+      label = paste0(
+        Count, " (", Percentage, "%)"
+      )
+    ),
+    vjust = -0.5
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Matched and Unmatched County Records",
+    x = "Merge Status",
+    y = "Number of County Records"
+  ) +
+  theme_minimal()
+```
+
+This chart shows that 3,144 of the 3,222 education records matched with the mental health dataset, resulting in a 97.58% match rate. The remaining 78 records were Puerto Rico municipios without corresponding CDC PLACES data. 
+
+These graphics give an overview of how successfully the datasets were combined.
+
+# Data Exploration Techniques
+
+## Exploratory Data Analysis
+
+Exploratory data analysis was useful because this project focuses on the relationship between two numerical variables. I used Pearson and Spearman correlations to measure the strength and direction of the relationship, along with scatterplots to look at the overall pattern. I also used the IQR method to find unusual county values. These methods fit my research question better than classification or text mining because those focus more on predicting categories or analyzing written information.
+
+```{r correlation-analysis}
+# Pearson correlation
+pearson_result <- cor.test(
+  analysis_data$BachelorsOrHigher_Pct,
+  analysis_data$MHLTH_AdjPrev,
+  method = "pearson"
+)
+
+# Spearman correlation
+spearman_result <- cor.test(
+  analysis_data$BachelorsOrHigher_Pct,
+  analysis_data$MHLTH_AdjPrev,
+  method = "spearman",
+  exact = FALSE
+)
+
+# Create a results table
+correlation_results <- data.frame(
+  Method = c("Pearson", "Spearman"),
+  Correlation = round(c(
+    as.numeric(pearson_result$estimate),
+    as.numeric(spearman_result$estimate)
+  ), 3),
+  P_Value = c(
+    format.pval(pearson_result$p.value, digits = 3, eps = 0.001),
+    format.pval(spearman_result$p.value, digits = 3, eps = 0.001)
+  ),
+  Observations = nrow(analysis_data)
+)
+
+knitr::kable(
+  correlation_results,
+  caption = "Correlation Between Educational Attainment and Age-Adjusted Mental Distress",
+  row.names = FALSE
+)
+```
+
+The Pearson correlation was -0.596, while the Spearman correlation was -0.627. Both showed a moderately strong negative relationship between educational attainment and mental distress. This means counties with higher percentages of adults holding a bachelor's degree or higher generally had lower rates of age-adjusted mental distress. Both results were statistically significant, with p-values below 0.001. The similar results suggest the relationship was consistent across both methods. Note that this does not mean higher education directly causes lower mental distress.
+
+```{r outlier-analysis}
+# Calculate IQR boundaries for each variable
+education_q1 <- quantile(analysis_data$BachelorsOrHigher_Pct, 0.25)
+education_q3 <- quantile(analysis_data$BachelorsOrHigher_Pct, 0.75)
+education_iqr <- IQR(analysis_data$BachelorsOrHigher_Pct)
+
+mental_q1 <- quantile(analysis_data$MHLTH_AdjPrev, 0.25)
+mental_q3 <- quantile(analysis_data$MHLTH_AdjPrev, 0.75)
+mental_iqr <- IQR(analysis_data$MHLTH_AdjPrev)
+
+# Identify upper and lower boundaries
+education_lower <- education_q1 - 1.5 * education_iqr
+education_upper <- education_q3 + 1.5 * education_iqr
+
+mental_lower <- mental_q1 - 1.5 * mental_iqr
+mental_upper <- mental_q3 + 1.5 * mental_iqr
+
+# Identify potential outliers
+education_outliers <- analysis_data[
+  analysis_data$BachelorsOrHigher_Pct < education_lower |
+  analysis_data$BachelorsOrHigher_Pct > education_upper,
+]
+
+mental_outliers <- analysis_data[
+  analysis_data$MHLTH_AdjPrev < mental_lower |
+  analysis_data$MHLTH_AdjPrev > mental_upper,
+]
+
+# Summarize results
+outlier_summary <- data.frame(
+  Variable = c("Educational Attainment", "Mental Distress"),
+  Lower_Bound = c(education_lower, mental_lower),
+  Upper_Bound = c(education_upper, mental_upper),
+  Potential_Outliers = c(
+    nrow(education_outliers),
+    nrow(mental_outliers)
+  )
+)
+
+knitr::kable(
+  outlier_summary,
+  digits = 2,
+  caption = "Potential Outliers Using the 1.5 x IQR Rule",
+  row.names = FALSE
+)
+```
+
+```{r examine-outliers}
+# Count outliers on each end of the distributions
+outlier_directions <- data.frame(
+  Variable = c("Educational Attainment", "Mental Distress"),
+  Lower_Outliers = c(
+    sum(analysis_data$BachelorsOrHigher_Pct < education_lower),
+    sum(analysis_data$MHLTH_AdjPrev < mental_lower)
+  ),
+  Upper_Outliers = c(
+    sum(analysis_data$BachelorsOrHigher_Pct > education_upper),
+    sum(analysis_data$MHLTH_AdjPrev > mental_upper)
+  )
+)
+
+knitr::kable(
+  outlier_directions,
+  caption = "Potential Outliers by Direction",
+  row.names = FALSE
+)
+
+# Examine the 10 counties with the highest educational attainment
+highest_education <- analysis_data[
+  order(analysis_data$BachelorsOrHigher_Pct, decreasing = TRUE),
+  c("STATE", "COUNTY", "BachelorsOrHigher_Pct", "MHLTH_AdjPrev")
+]
+
+knitr::kable(
+  head(highest_education, 10),
+  digits = 2,
+  caption = "Ten Counties with the Highest Educational Attainment",
+  row.names = FALSE
+)
+
+# Examine counties flagged for mental distress
+mental_outlier_details <- analysis_data[
+  analysis_data$MHLTH_AdjPrev < mental_lower |
+    analysis_data$MHLTH_AdjPrev > mental_upper,
+  c("STATE", "COUNTY", "BachelorsOrHigher_Pct", "MHLTH_AdjPrev")
+]
+
+mental_outlier_details <- mental_outlier_details[
+  order(mental_outlier_details$MHLTH_AdjPrev),
+]
+
+knitr::kable(
+  mental_outlier_details,
+  digits = 2,
+  caption = "Counties with Unusual Mental Distress Values",
+  row.names = FALSE
+)
+```
+
+I used the IQR method to identify unusually high or low values in education and mental distress. The analysis found 139 potential outliers in educational attainment, all on the higher end of the distribution. Some examples included Falls Church and Arlington County in Virginia. For mental distress, 19 potential outliers were found: two with unusually low rates and 17 with unusually high rates. Eleven of the 17 high outliers were in West Virginia. These results showed that some counties differed considerably from the rest. I kept the outliers because they may represent real differences between counties rather than errors in the data.
+
+```{r correlation-sensitivity}
+# Identify observations flagged as outliers in either variable
+outlier_flags <- (
+  analysis_data$BachelorsOrHigher_Pct < education_lower |
+  analysis_data$BachelorsOrHigher_Pct > education_upper |
+  analysis_data$MHLTH_AdjPrev < mental_lower |
+  analysis_data$MHLTH_AdjPrev > mental_upper
+)
+
+# Create a comparison dataset without flagged observations
+no_outliers <- analysis_data[!outlier_flags, ]
+
+# Compare correlations
+sensitivity_results <- data.frame(
+  Dataset = c("All Counties", "Without Potential Outliers"),
+  Observations = c(
+    nrow(analysis_data),
+    nrow(no_outliers)
+  ),
+  Pearson = round(c(
+    cor(
+      analysis_data$BachelorsOrHigher_Pct,
+      analysis_data$MHLTH_AdjPrev
+    ),
+    cor(
+      no_outliers$BachelorsOrHigher_Pct,
+      no_outliers$MHLTH_AdjPrev
+    )
+  ), 3),
+  Spearman = round(c(
+    cor(
+      analysis_data$BachelorsOrHigher_Pct,
+      analysis_data$MHLTH_AdjPrev,
+      method = "spearman"
+    ),
+    cor(
+      no_outliers$BachelorsOrHigher_Pct,
+      no_outliers$MHLTH_AdjPrev,
+      method = "spearman"
+    )
+  ), 3)
+)
+
+knitr::kable(
+  sensitivity_results,
+  caption = "Correlation Comparison With and Without Potential Outliers",
+  row.names = FALSE
+)
+```
+
+I also compared the correlations with and without potential outliers. After removing the flagged counties, the Pearson correlation changed from -0.596 to -0.550, while Spearman changed from -0.627 to -0.588. Both relationships became slightly weaker but remained negative. This suggests that the overall relationship was not mainly driven by unusual counties. I kept the outliers in the main analysis because they may represent real differences rather than data errors.
+
+Overall, the analysis showed a moderately strong negative relationship between educational attainment and frequent mental distress across counties. The correlations, scatterplot, and outlier analysis helped show this pattern and identify counties with unusual values. I could use these findings to help narrow down further comparisons between states and geographic regions and see whether the relationship is consistent across different areas. This will help to better understand how education and mental health are related across U.S. counties.
+
+## Categorical Data Analysis
+
+I used categorical data analysis to compare education and mental health across states. Since the dataset includes state information, counties can be grouped to compare average educational attainment and mental distress. I chose these comparisons instead of classification methods because the project focuses on describing patterns rather than predicting categories. This also helps show whether the relationship between education and mental health differs across states.
+
+```{r state-comparisons, fig.cap="Average county mental distress in the ten states with the lowest and highest averages."}
+# Calculate average education and mental distress by state
+state_summary <- aggregate(
+  cbind(BachelorsOrHigher_Pct, MHLTH_AdjPrev) ~ STATE,
+  data = analysis_data,
+  FUN = mean
+)
+
+# Count the number of counties in each state
+county_counts <- as.data.frame(
+  table(analysis_data$STATE)
+)
+
+names(county_counts) <- c("STATE", "County_Count")
+
+# Combine averages and county counts
+state_summary <- merge(
+  state_summary,
+  county_counts,
+  by = "STATE"
+)
+
+# Rename columns
+names(state_summary) <- c(
+  "State",
+  "Average_Education_Pct",
+  "Average_Mental_Distress",
+  "County_Count"
+)
+
+# Exclude District of Columbia from state rankings
+state_summary_states <- subset(
+  state_summary,
+  State != "District of Columbia"
+)
+
+# Sort states by average mental distress
+state_summary_states <- state_summary_states[
+  order(state_summary_states$Average_Mental_Distress),
+]
+
+# Select lowest and highest 10 states
+lowest_states <- head(state_summary_states, 10)
+highest_states <- tail(state_summary_states, 10)
+
+# Display results
+knitr::kable(
+  lowest_states,
+  digits = 2,
+  caption = "Ten States with the Lowest Average County Mental Distress",
+  row.names = FALSE
+)
+
+knitr::kable(
+  highest_states,
+  digits = 2,
+  caption = "Ten States with the Highest Average County Mental Distress",
+  row.names = FALSE
+)
+```
+
+```{r state-comparison-chart, fig.cap="Ten states with the lowest and highest average county mental distress."}
+# Combine the lowest and highest state groups
+state_comparison <- rbind(
+  transform(lowest_states, Group = "Lowest 10"),
+  transform(highest_states, Group = "Highest 10")
+)
+
+# Create comparison chart
+ggplot(
+  state_comparison,
+  aes(
+    x = reorder(State, Average_Mental_Distress),
+    y = Average_Mental_Distress
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~Group, scales = "free_y") +
+  labs(
+    title = "Average Mental Distress Across Selected States",
+    x = "State",
+    y = "Average County Mental Distress (%)"
+  ) +
+  theme_minimal()
+```
+
+The comparisons showed noticeable differences between states. Hawaii, Nebraska, and South Dakota had some of the lowest average mental distress rates, while West Virginia, Tennessee, and Arkansas had some of the highest. West Virginia also had relatively low average educational attainment at 18.20%, compared with 39.86% in New Jersey. This was consistent with the negative relationship found in the correlation analysis. The number of counties varied between states, so these averages should be interpreted with that difference in mind.
+
+These comparisons helped show how education and mental health differ across states. They also showed that the relationship found across all counties may not look exactly the same everywhere. I can use these results alongside the county maps to look more closely at regional differences and better understand the patterns in the data.
+
+## Geospatial Analysis
+
+I chose geospatial analysis because the project uses county-level data from across the United States. Mapping the data makes it easier to see regional patterns that might be harder to notice in tables or scatterplots. I used maps instead of other types of spatial models because my goal was to explore geographic differences. This method helps show whether educational attainment and mental distress follow similar geographic patterns.
+
+```{r prepare-maps}
+# Prepare education map data
+education_map <- data.frame(
+  fips = as.character(analysis_data$TL_GEO_ID),
+  BachelorsOrHigher_Pct = analysis_data$BachelorsOrHigher_Pct
+)
+
+# Prepare mental health map data
+mental_health_map <- data.frame(
+  fips = as.character(analysis_data$TL_GEO_ID),
+  MHLTH_AdjPrev = analysis_data$MHLTH_AdjPrev
+)
+
+# Check county identifiers
+stopifnot(
+  nrow(education_map) == 3144,
+  nrow(mental_health_map) == 3144,
+  !anyDuplicated(education_map$fips),
+  !anyDuplicated(mental_health_map$fips),
+  !anyNA(education_map$fips),
+  !anyNA(mental_health_map$fips),
+  all(nchar(education_map$fips) == 5),
+  all(nchar(mental_health_map$fips) == 5)
+)
+```
+
+```{r education-map, fig.width=10, fig.height=7, fig.cap="County-level educational attainment across the United States. Brighter yellow and green shading represents higher percentages of adults with a bachelor's degree or higher."}
+# County level educational attainment map
+plot_usmap(
+  regions = "counties",
+  data = education_map,
+  values = "BachelorsOrHigher_Pct",
+  color = "white",
+  linewidth = 0.1
+) +
+  scale_fill_viridis_c(
+    name = "Bachelor's Degree\nor Higher (%)",
+    na.value = "grey90"
+  ) +
+  labs(
+    title = "Educational Attainment Across U.S. Counties",
+    subtitle = "Adults age 25 and older with a bachelor's degree or higher"
+  ) +
+  theme(legend.position = "right")
+```
+
+```{r mental-health-map, fig.width=10, fig.height=7, fig.cap="County-level age-adjusted frequent mental distress across the United States. Brighter yellow and green shading represents higher prevalence."}
+# County-level mental distress map
+plot_usmap(
+  regions = "counties",
+  data = mental_health_map,
+  values = "MHLTH_AdjPrev",
+  color = "white",
+  linewidth = 0.1
+) +
+  scale_fill_viridis_c(
+    name = "Mental Distress\n(%)",
+    na.value = "grey90"
+  ) +
+  labs(
+    title = "Frequent Mental Distress Across U.S. Counties",
+    subtitle = "Age-adjusted prevalence by county"
+  ) +
+  theme(legend.position = "right")
+```
+
+The education map showed higher bachelor's degree attainment around major cities, university towns, and parts of the Northeast and West Coast. Lower rates were more common across rural areas of the South and Appalachia. The mental distress map showed higher rates in Appalachia, parts of the Deep South, and some areas of the Southwest. Lower rates were more common across the Upper Midwest and Northern Plains.
+
+Comparing the maps showed a general pattern where areas with lower educational attainment often had higher mental distress. This was consistent with the negative correlation found earlier. The maps also made regional differences easier to see than the tables and scatterplots. However, they only show visual geographic patterns and do not prove that education causes differences in mental health.
+
+Note: The two maps use different color scales, so the same shade does not represent the same percentage in both maps.
+
+The maps helped show how education and mental health differ across regions of the country. They supported the patterns found in the correlation and state comparisons and made it easier to identify areas with higher or lower rates. I can use these findings to help with comparisons between counties and better understand how education and mental health are related across different parts of the country.
+
+# Conclusion
+
+This project examined whether educational attainment is associated with frequent mental distress across U.S. counties. The analysis found a moderately strong negative relationship between the percentage of adults with a bachelor's degree or higher and age-adjusted mental distress. The Pearson correlation was -0.596 and the Spearman correlation was -0.627. The relationship remained negative even after excluding potential outliers, suggesting that the overall pattern was not mainly caused by unusual counties.
+
+The state comparisons and maps also showed differences across the country. New Jersey had relatively high educational attainment and low mental distress, while West Virginia had lower educational attainment and higher mental distress. The maps showed similar regional patterns, with some areas of lower educational attainment also having higher mental distress. These findings suggest that geographic differences are worth considering when studying the relationship between education and mental health.
+
+I can use these results to guide the rest of the project by exploring other factors that may be related to mental health, such as population, income, and access to healthcare. They will also help determine which charts, maps, and filters would be useful in the final Shiny application. This analysis provides a better understanding of the relationship between education and mental health while acknowledging that an association does not prove causation.
+
+# Data Sources
+
+- **National Historical Geographic Information System (NHGIS):** American Community Survey 2018–2022 five-year estimates, Table B15003 (Educational Attainment), dataset ds262. [https://www.nhgis.org/](https://www.nhgis.org/)
+
+- **CDC PLACES:** PLACES County Data, GIS Friendly Format, 2024 release. Used for age-adjusted and crude frequent mental distress estimates and county population data. [CDC PLACES County Data](https://healthdata.gov/CDC/PLACES-County-Data-GIS-Friendly-Format-2024-releas/55re-k4im)
+
+Note: R code used in this report was partially written with assistance from ChatGPT 6
+
+
