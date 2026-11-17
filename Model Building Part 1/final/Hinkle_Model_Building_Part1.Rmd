@@ -1,0 +1,614 @@
+---
+title: "Model Building Part 1"
+author: "Mika Hinkle"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+
+project_dir <- normalizePath("../..")
+knitr::opts_knit$set(root.dir = project_dir)
+
+library(tidyverse)
+library(usmap)
+```
+
+
+# Introduction
+
+This project looks at whether educational attainment is associated with mental health outcomes across U.S. counties. Three methods are used to explore this relationship:
+
+**Regression:** Examines the relationship between educational attainment and frequent mental distress. A second model adds lack of health insurance to see whether the relationship changes.
+
+**Principal Component Analysis (PCA):** Combines six health variables into a smaller number of components to identify broader health patterns across counties.
+
+**Clustering:** Groups counties based on their health characteristics and compares educational attainment across the resulting groups.
+
+All three methods use county-level data. The goal is to identify patterns and associations, not to establish cause and effect.
+
+# Data Preparation
+
+I imported the ACS education data and CDC PLACES health data. Both contain county-level information, so they need to be combined before modeling. I also checked the number of records and variables in each dataset.
+
+```{r import-data}
+# Import education data (processed)
+education <- read.csv(
+  "Data/processed/education_working.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  colClasses = "character"
+)
+
+# Import full PLACES dataset (raw for all columns)
+places <- read.csv(
+  "Data/raw/export.csv",
+  stringsAsFactors = FALSE,
+  check.names = FALSE,
+  colClasses = "character"
+)
+
+# Summarize dataset dimensions
+data_overview <- data.frame(
+  Dataset = c("Education", "PLACES"),
+  Records = c(nrow(education), nrow(places)),
+  Columns = c(ncol(education), ncol(places))
+)
+
+knitr::kable(
+  data_overview,
+  caption = "Initial Dataset Dimensions",
+  row.names = FALSE
+)
+
+```
+
+The education dataset contains 3222 records, compared to 3144 in PLACES. The data was initially imported as character values to preserve county FIPS codes, including leading zeros. I then converted the variables needed for the analysis to numeric values and calculated the percentage of adults with a bachelor's degree or higher using the four degree categories.
+
+```{r}
+# Education variables
+education_numeric <- c(
+  "AQPKE001",
+  "AQPKE022",
+  "AQPKE023",
+  "AQPKE024",
+  "AQPKE025"
+)
+
+education[education_numeric] <- lapply(
+  education[education_numeric],
+  function(x) as.numeric(gsub(",", "", trimws(x)))
+)
+
+# PLACES variables
+places_numeric <- c(
+  "TotalPopulation",
+  "ACCESS2_AdjPrev",
+  "DEPRESSION_AdjPrev",
+  "GHLTH_AdjPrev",
+  "MHLTH_AdjPrev",
+  "PHLTH_AdjPrev",
+  "DISABILITY_AdjPrev"
+)
+
+places[places_numeric] <- lapply(
+  places[places_numeric],
+  function(x) as.numeric(gsub(",", "", trimws(x)))
+)
+```
+
+
+```{r}
+education$BachelorsOrHigher_Pct <- with(
+  education,
+  ifelse(
+    AQPKE001 > 0,
+    (AQPKE022 + AQPKE023 + AQPKE024 + AQPKE025) /
+      AQPKE001 * 100,
+    NA_real_
+  )
+)
+```
+
+I combined the datasets using county FIPS codes. A left join kept all education records, including counties without a matching PLACES record.
+
+```{r}
+merged_data <- merge(
+  education,
+  places,
+  by.x = "TL_GEO_ID",
+  by.y = "CountyFIPS",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+# Calculate merge results
+matched <- sum(!is.na(merged_data$MHLTH_AdjPrev))
+unmatched <- sum(is.na(merged_data$MHLTH_AdjPrev))
+
+merge_summary <- data.frame(
+  Measure = c(
+    "Education Records",
+    "PLACES Records",
+    "Merged Records",
+    "Matched Records",
+    "Unmatched Records",
+    "Match Rate (%)"
+  ),
+  Result = c(
+    nrow(education),
+    nrow(places),
+    nrow(merged_data),
+    matched,
+    unmatched,
+    round(matched / nrow(education) * 100, 2)
+  )
+)
+
+knitr::kable(
+  merge_summary,
+  caption = "County Data Merge Results",
+  row.names = FALSE
+)
+```
+
+The merge matched 3,144 counties, leaving 78 unmatched. This resulted in a match rate of 97.58%. The unmatched counties did not have corresponding PLACES data.
+
+I selected one education variable and six health variables for the analysis. I checked their missing values before creating the modeling dataset. Other PLACES variables were left out because they had a lot more missing data.
+
+```{r}
+# Variables being considered for modeling
+model_variables <- c(
+  "BachelorsOrHigher_Pct",
+  "MHLTH_AdjPrev",
+  "DEPRESSION_AdjPrev",
+  "PHLTH_AdjPrev",
+  "GHLTH_AdjPrev",
+  "ACCESS2_AdjPrev",
+  "DISABILITY_AdjPrev"
+)
+
+# Summarize missing values
+missing_summary <- data.frame(
+  Variable = model_variables,
+  Missing = sapply(
+    merged_data[model_variables],
+    function(x) sum(is.na(x))
+  ),
+  Available = sapply(
+    merged_data[model_variables],
+    function(x) sum(!is.na(x))
+  )
+)
+
+missing_summary$Missing_Percent <- round(
+  missing_summary$Missing / nrow(merged_data) * 100, 2
+)
+
+knitr::kable(
+  missing_summary,
+  caption = "Missing Values in Potential Modeling Variables",
+  row.names = FALSE
+)
+```
+
+The education variable had no missing values, while each of the six health variables had 78 missing records. I left out other health measures because several had 805 missing records each, which would have reduced the modeling sample.
+
+I created a modeling dataset using only counties with complete data for all seven variables. This keeps the same counties in all three modeling methods.
+
+```{r}
+# Create complete modeling dataset
+model_data <- merged_data[
+  complete.cases(merged_data[model_variables]),
+  model_variables
+]
+
+# Summarize modeling dataset
+model_data_summary <- data.frame(
+  Measure = c(
+    "Original merged records",
+    "Complete modeling records",
+    "Records removed"
+  ),
+  Result = c(
+    nrow(merged_data),
+    nrow(model_data),
+    nrow(merged_data) - nrow(model_data)
+  )
+)
+
+knitr::kable(
+  model_data_summary,
+  caption = "Modeling Dataset Summary",
+  row.names = FALSE
+)
+```
+
+The final modeling dataset contains 3144 counties.
+
+I reviewed the summary statistics to check the values and distributions before modeling.
+
+```{r}
+summary(model_data)
+```
+
+The average bachelor's-or-higher percentage is 23.49%, while the average prevalence of frequent mental distress is 18.68%.
+
+I also calculated correlations to see how the education and health variables relate to each other.
+
+```{r}
+correlation_matrix <- cor(model_data)
+
+knitr::kable(
+  round(correlation_matrix, 2),
+  caption = "Correlation Matrix of Modeling Variables"
+)
+```
+
+Educational attainment was negatively correlated with all six health measures. The strongest correlations were with poor physical health and disability (-0.67), followed by poor general health (-0.64). Several health variables were also strongly correlated with each other, which was considered when choosing variables for the models.
+
+Finally, I created a scatterplot to look at the relationship between educational attainment and frequent mental distress before running the regression.
+
+```{r education-mental-health-plot}
+plot(
+  model_data$BachelorsOrHigher_Pct,
+  model_data$MHLTH_AdjPrev,
+  xlab = "Adults with Bachelor's Degree or Higher (%)",
+  ylab = "Frequent Mental Distress (%)",
+  main = "Education and Mental Health Across U.S. Counties"
+)
+
+abline(
+  lm(MHLTH_AdjPrev ~ BachelorsOrHigher_Pct, data = model_data)
+)
+```
+
+The plot shows a negative relationship: counties with higher educational attainment generally have lower frequent mental distress. This relationship is examined further in the regression analysis.
+
+
+# Regression Analysis
+
+## Model 1
+
+I first ran a simple linear regression to examine the relationship between educational attainment and frequent mental distress.
+
+```{r regression-model1}
+model1 <- lm(
+  MHLTH_AdjPrev ~ BachelorsOrHigher_Pct,
+  data = model_data
+)
+
+summary(model1)
+```
+
+The results show a significant negative relationship between education and mental distress (p < 0.001). The coefficient was -0.1356, meaning that a one percentage-point increase in educational attainment was associated with about a 0.136 percentage-point decrease in predicted mental distress. The model's R-squared was 0.3556, meaning education explained about 35.6% of the variation in mental distress across counties.
+
+I checked the diagnostic plots to see whether there were any major problems with the regression assumptions.
+
+```{r regression-diagnostics1, fig.width=10, fig.height=8}
+par(mfrow = c(2, 2))
+plot(model1)
+par(mfrow = c(1, 1))
+```
+
+The plots did not show any major issues. The residuals were reasonably centered around zero, approximately normal, and had relatively consistent variance. There were also no severely influential observations based on Cook's distance.
+
+## Model 2
+
+For the second model, I added lack of health insurance `ACCESS2_AdjPrev` to see whether the relationship between education and mental distress changed.
+
+```{r regression-model2}
+model2 <- lm(
+  MHLTH_AdjPrev ~ BachelorsOrHigher_Pct + ACCESS2_AdjPrev,
+  data = model_data
+)
+
+summary(model2)
+```
+
+Education remained negatively associated with mental distress, with a coefficient of -0.1295 (p < 0.001). This was only slightly smaller than in the first model. Lack of health insurance also had a significant positive relationship with mental distress (coefficient = 0.0288, p < 0.001).
+
+The R-squared increased slightly from 0.3556 to 0.3600, meaning the second model explained 36.0% of the variation in mental distress. This was a small improvement over the first model.
+
+I checked the diagnostic plots again to see whether the second model showed any major issues.
+
+```{r regression-diagnostics2, fig.width=10, fig.height=8}
+par(mfrow = c(2, 2))
+plot(model2)
+par(mfrow = c(1, 1))
+```
+
+The second model showed similar results to the first, with no major problems in the diagnostic plots. The residuals were reasonably normal, variance was relatively consistent, and there were no severely influential observations.
+
+Both models showed a negative relationship between educational attainment and mental distress. Adding lack of health insurance made little difference to the education coefficient, which remained strongly negative and significant. These results suggest that the relationship is fairly consistent, although they do not establish that education causes better mental health.
+
+
+# Principal Component Analysis (PCA)
+
+PCA was used to summarize the six health variables into fewer components because several of them were strongly correlated. Education was left out so it could be compared with the health components afterward. The variables were standardized before running PCA so they could be compared on the same scale.
+
+```{r pca-model}
+pca_variables <- c(
+  "MHLTH_AdjPrev",
+  "DEPRESSION_AdjPrev",
+  "PHLTH_AdjPrev",
+  "GHLTH_AdjPrev",
+  "ACCESS2_AdjPrev",
+  "DISABILITY_AdjPrev"
+)
+
+pca_data <- model_data[, pca_variables]
+
+pca_model <- prcomp(
+  pca_data,
+  center = TRUE,
+  scale. = TRUE
+)
+
+summary(pca_model)
+```
+
+The first component explains 70.66% of the variation, while the second explains another 20.60%. Together, they explain 91.26% of the total variation, so I retained the first two components for the rest of the analysis.
+
+I examined the loadings to see which health variables contributed most to each component.
+
+```{r pca-loadings}
+pca_loadings <- round(
+  pca_model$rotation[, 1:2],
+  3
+)
+
+knitr::kable(
+  pca_loadings,
+  caption = "Loadings for the First Two Principal Components"
+)
+```
+
+PC1 has positive loadings across all six variables, with the largest contributions from poor physical health (0.473), disability (0.469), poor general health (0.460), and mental distress (0.445). This suggests that PC1 represents overall health burden, with higher scores indicating worse health outcomes.
+
+PC2 is mainly influenced by depression (0.660) and lack of health insurance (-0.667). It represents a contrast between these two measures, while the other variables contribute less.
+
+I then compared the PCA scores with educational attainment to see how education relates to the health components.
+
+```{r education-pca-correlations}
+education_pc_correlations <- data.frame(
+  Component = c("PC1", "PC2"),
+  Correlation = c(
+    cor(model_data$BachelorsOrHigher_Pct, pca_model$x[, "PC1"]),
+    cor(model_data$BachelorsOrHigher_Pct, pca_model$x[, "PC2"])
+  )
+)
+
+knitr::kable(
+  education_pc_correlations,
+  digits = 3,
+  caption = "Correlations Between Educational Attainment and PCA Components"
+)
+```
+
+Education had a strong negative correlation with PC1 (-0.663) and a very weak positive correlation with PC2 (0.083). This suggests that counties with higher educational attainment tend to have lower overall health-burden scores, but have little relationship with the second component.
+
+PCA showed that two components captured most of the variation across the health variables. The first component had a strong negative relationship with education, which is consistent with the regression results. These components were also used in the following clustering analysis.
+
+
+# K-means Clustering
+
+I used k-means clustering to group counties based on their health characteristics. The first two PCA components were used for clustering because they summarize most of the variation across the six health variables. Educational attainment was left out so it could be compared across the resulting groups.
+
+I first used the elbow method to help decide how many clusters to use. It compares the amount of within-cluster variation for different numbers of clusters.
+
+```{r prepare-cluster-data}
+cluster_data <- pca_model$x[, 1:2]
+```
+
+
+```{r cluster-elbow}
+set.seed(123)
+
+wss <- sapply(1:10, function(k) {
+  kmeans(cluster_data, centers = k, nstart = 25)$tot.withinss
+})
+
+plot(
+  1:10,
+  wss,
+  type = "b",
+  xlab = "Number of Clusters (k)",
+  ylab = "Within-Cluster Sum of Squares",
+  main = "Elbow Method for County Clustering"
+)
+```
+
+The plot shows a large drop in variation when moving from one to two clusters, followed by smaller improvements. The elbow appears around two or three clusters, so I compared both options.
+
+```{r cluster-sizes}
+set.seed(123)
+
+kmeans_2 <- kmeans(
+  cluster_data,
+  centers = 2,
+  nstart = 25
+)
+
+set.seed(123)
+
+kmeans_3 <- kmeans(
+  cluster_data,
+  centers = 3,
+  nstart = 25
+)
+
+# Compare cluster sizes
+cluster_sizes <- data.frame(
+  Model = c(
+    rep("2 Clusters", 2),
+    rep("3 Clusters", 3)
+  ),
+  Cluster = c(
+    names(table(kmeans_2$cluster)),
+    names(table(kmeans_3$cluster))
+  ),
+  Counties = c(
+    as.integer(table(kmeans_2$cluster)),
+    as.integer(table(kmeans_3$cluster))
+  )
+)
+
+knitr::kable(
+  cluster_sizes,
+  caption = "County Counts for the Two Clustering Solutions",
+  row.names = FALSE
+)
+```
+
+The two-cluster solution produced groups of 1413 and 1731 counties. The three-cluster solution produced groups of 1033, 825, and 1286 counties. All three groups were large enough to make useful comparisons.
+
+```{r cluster-summaries}
+# Summary for 2 clusters
+cluster_summary_2 <- aggregate(
+  model_data,
+  by = list(Cluster = kmeans_2$cluster),
+  FUN = mean
+)
+
+# Summary for 3 clusters
+cluster_summary_3 <- aggregate(
+  model_data,
+  by = list(Cluster = kmeans_3$cluster),
+  FUN = mean
+)
+
+knitr::kable(
+  round(cluster_summary_2, 2),
+  caption = "Average Characteristics of the Two Clusters"
+)
+
+knitr::kable(
+  round(cluster_summary_3, 2),
+  caption = "Average Characteristics of the Three Clusters"
+)
+```
+
+The two-cluster solution separates counties into groups with generally better or worse health outcomes. The three-cluster solution adds an intermediate group, providing more detail.
+
+I selected three clusters because they provide a clearer breakdown of the different health profiles without creating any unusually small groups.
+
+Cluster 1 had the highest average educational attainment (31.30%) and lowest mental distress (16.28%). Cluster 2 had the lowest educational attainment (15.46%) and highest mental distress (21.17%). Cluster 3 generally fell between the other two groups. This shows that educational attainment differed across the health-based clusters, even though education was not used to create them.
+
+I also plotted the clusters using the first two principal components to see how the counties were separated.
+
+```{r cluster-plot, fig.width=10, fig.height=7}
+plot(
+  pca_model$x[, 1],
+  pca_model$x[, 2],
+  col = kmeans_3$cluster,
+  pch = 19,
+  xlab = "Principal Component 1",
+  ylab = "Principal Component 2",
+  main = "County Clusters Based on Health Characteristics"
+)
+
+legend(
+  "topright",
+  legend = paste("Cluster", 1:3),
+  col = 1:3,
+  pch = 19
+)
+```
+
+Most of the separation occurs along PC1, which represents overall health burden. The groups overlap somewhat, suggesting that county health characteristics fall along a range rather than forming three completely separate groups.
+
+## Geographic Distribution of Clusters
+
+I mapped the clusters to see how they were distributed across the United States. Each county was matched to its cluster using its FIPS code.
+
+```{r prepare-cluster-map}
+# Identify counties included in the modeling dataset
+complete_model_rows <- complete.cases(
+  merged_data[, model_variables]
+)
+
+# Prepare cluster map data
+cluster_map_data <- data.frame(
+  fips = as.character(
+    merged_data$TL_GEO_ID[complete_model_rows]
+  ),
+  Cluster = factor(
+    kmeans_3$cluster,
+    levels = c(1, 3, 2),
+    labels = c(
+      "Lower health burden",
+      "Intermediate health burden",
+      "Higher health burden"
+    )
+  )
+)
+
+# Check county identifiers and cluster assignments
+stopifnot(
+  nrow(cluster_map_data) == nrow(model_data),
+  nrow(cluster_map_data) == length(kmeans_3$cluster),
+  !anyDuplicated(cluster_map_data$fips),
+  !anyNA(cluster_map_data$fips),
+  all(nchar(cluster_map_data$fips) == 5)
+)
+```
+
+
+
+```{r cluster-map, fig.width=10, fig.height=7, fig.cap="U.S. counties grouped into three clusters based on their health characteristics. The clusters represent lower, intermediate, and higher overall health burden."}
+# County-level health cluster map
+plot_usmap(
+  regions = "counties",
+  data = cluster_map_data,
+  values = "Cluster",
+  color = "white",
+  linewidth = 0.1
+) +
+  ggplot2::scale_fill_brewer(
+  palette = "RdYlGn",
+  direction = -1,
+  name = "Health Cluster",
+  na.value = "grey90",
+  drop = FALSE
+) +
+  labs(
+    title = "Health Clusters Across U.S. Counties",
+    subtitle = "County groupings based on six health measures"
+  ) +
+  theme(legend.position = "right")
+```
+
+The map shows some clear regional patterns. Counties with lower health burden are more common across the Upper Midwest, Great Plains, Mountain West, and parts of the Northeast. Higher health-burden counties are more concentrated across the South and Appalachia, while the intermediate group is spread across a wider range of regions.
+
+The map suggests that counties with similar health profiles are often found in the same general regions, although this pattern is not consistent everywhere.
+
+# Conclusion
+
+Overall, the results showed a negative relationship between educational attainment and mental distress across U.S. counties.
+
+The regression models found that counties with higher educational attainment tended to have lower mental distress. This relationship remained about the same after adding lack of health insurance to the second model.
+
+PCA showed that two components explained 91.26% of the variation across the six health variables. The first component represented overall health burden and had a strong negative correlation with education (-0.663).
+
+The clustering analysis identified three groups of counties with lower, intermediate, and higher health burdens. Counties in the lower health-burden group generally had higher educational attainment, while those in the higher health-burden group had lower educational attainment. The map also showed regional patterns, with higher health-burden counties appearing more often in parts of the South and Appalachia.
+
+All three methods showed a similar pattern: counties with higher educational attainment generally had better health outcomes. However, this does not mean that education directly causes better mental health. Since the analysis uses county-level averages, the results also cannot be assumed to apply to individuals. Other social and economic factors may help explain these differences.
+
+Note: R code used in this report was partially written with assistance from ChatGPT 6.
+
+
+
