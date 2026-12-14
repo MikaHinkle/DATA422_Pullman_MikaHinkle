@@ -1,0 +1,434 @@
+---
+title: "Educational Attainment and Mental Health Across U.S. Counties"
+author: "Mika Hinkle"
+output:
+  html_document:
+    toc: false
+    theme: readable
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+
+required_packages <- c("shiny", "rmarkdown", "knitr", "dplyr", "tidyr", "ggplot2", "DT", "usmap")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages) > 0) {
+  stop(paste(
+    "Install these packages before running the app:",
+    paste(missing_packages, collapse = ", ")
+  ))
+}
+
+library(shiny)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+find_project_root <- function() {
+  candidates <- unique(normalizePath(
+    c(getwd(), file.path(getwd(), ".."), file.path(getwd(), "../..")),
+    winslash = "/",
+    mustWork = FALSE
+  ))
+  for (candidate in candidates) {
+    if (dir.exists(file.path(candidate, "Data"))) return(candidate)
+  }
+  stop("Could not find the project Data folder, keep the Final folder inside the project repository.")
+}
+
+find_column <- function(data, choices, required = TRUE) {
+  found <- choices[choices %in% names(data)]
+  if (length(found) == 0) {
+    if (required) stop(paste("Could not find a required column, checked:", paste(choices, collapse = ", ")))
+    return(NULL)
+  }
+  found[1]
+}
+
+safe_numeric <- function(x) {
+  as.numeric(gsub(",", "", gsub("%", "", as.character(x), fixed = TRUE)))
+}
+
+standardize_fips <- function(x) {
+  x <- as.character(x)
+  x <- sub("\\.0$", "", x)
+  x <- gsub("[^0-9]", "", x)
+  empty <- !is.na(x) & nchar(x) == 0
+  x[empty] <- NA_character_
+  long <- !is.na(x) & nchar(x) > 5
+  x[long] <- substr(x[long], nchar(x[long]) - 4, nchar(x[long]))
+  short <- !is.na(x) & nchar(x) < 5
+  x[short] <- paste0(strrep("0", 5 - nchar(x[short])), x[short])
+  x
+}
+
+project_root <- find_project_root()
+education_path <- file.path(project_root, "Data", "processed", "education_working.csv")
+places_options <- c(
+  file.path(project_root, "Data", "raw", "export.csv"),
+  file.path(project_root, "Data", "processed", "places_working.csv")
+)
+places_path <- places_options[file.exists(places_options)][1]
+
+if (!file.exists(education_path)) {
+  stop("Missing Data/processed/education_working.csv. Check the project folder and file name.")
+}
+if (length(places_path) == 0 || is.na(places_path)) {
+  stop("Could not find Data/raw/export.csv or Data/processed/places_working.csv.")
+}
+
+education_raw <- read.csv(education_path, stringsAsFactors = FALSE, check.names = FALSE)
+places_raw <- read.csv(places_path, stringsAsFactors = FALSE, check.names = FALSE)
+
+education_fips_col <- find_column(education_raw, c("TL_GEO_ID", "CountyFIPS", "GEOID", "GEO_ID"))
+places_fips_col <- find_column(places_raw, c("CountyFIPS", "TL_GEO_ID", "GEOID", "GEO_ID"))
+
+if ("BachelorsOrHigher_Pct" %in% names(education_raw)) {
+  education_pct <- safe_numeric(education_raw$BachelorsOrHigher_Pct)
+} else {
+  total_col <- find_column(education_raw, c("AQPKE001"))
+  degree_cols <- c("AQPKE022", "AQPKE023", "AQPKE024", "AQPKE025")
+  if (!all(degree_cols %in% names(education_raw))) {
+    stop("The education file needs BachelorsOrHigher_Pct or the ACS columns AQPKE001 and AQPKE022-AQPKE025.")
+  }
+  total <- safe_numeric(education_raw[[total_col]])
+  degree_total <- rowSums(as.data.frame(lapply(education_raw[degree_cols], safe_numeric)), na.rm = TRUE)
+  education_pct <- 100 * degree_total / total
+}
+
+health_vars <- c(
+  "MHLTH_AdjPrev", "DEPRESSION_AdjPrev", "PHLTH_AdjPrev",
+  "GHLTH_AdjPrev", "ACCESS2_AdjPrev", "DISABILITY_AdjPrev"
+)
+missing_health_vars <- setdiff(health_vars, names(places_raw))
+if (length(missing_health_vars) > 0) {
+  stop(paste("The PLACES file is missing:", paste(missing_health_vars, collapse = ", ")))
+}
+
+education_data <- data.frame(
+  CountyFIPS = standardize_fips(education_raw[[education_fips_col]]),
+  BachelorsOrHigher_Pct = education_pct,
+  stringsAsFactors = FALSE
+)
+
+places_state_col <- find_column(places_raw, c("StateAbbr", "STATE_ABBR", "STUSPS"), required = FALSE)
+places_county_col <- find_column(places_raw, c("LocationName", "CountyName", "County", "NAME"), required = FALSE)
+
+places_data <- data.frame(
+  CountyFIPS = standardize_fips(places_raw[[places_fips_col]]),
+  stringsAsFactors = FALSE
+)
+places_data$StateAbbr <- if (is.null(places_state_col)) "Unknown" else as.character(places_raw[[places_state_col]])
+places_data$County <- if (is.null(places_county_col)) places_data$CountyFIPS else as.character(places_raw[[places_county_col]])
+for (variable in health_vars) {
+  places_data[[variable]] <- safe_numeric(places_raw[[variable]])
+}
+
+
+places_rows <- match(education_data$CountyFIPS, places_data$CountyFIPS)
+merged_data <- education_data
+merged_data$StateAbbr <- places_data$StateAbbr[places_rows]
+merged_data$County <- places_data$County[places_rows]
+for (variable in health_vars) {
+  merged_data[[variable]] <- places_data[[variable]][places_rows]
+}
+
+core_vars <- c("BachelorsOrHigher_Pct", health_vars)
+model_data <- merged_data[complete.cases(merged_data[, core_vars]), ]
+model_data$StateAbbr[is.na(model_data$StateAbbr) | model_data$StateAbbr == ""] <- "Unknown"
+model_data$County[is.na(model_data$County) | model_data$County == ""] <- model_data$CountyFIPS
+
+if (nrow(model_data) < 3) stop("The merged data has too few complete counties to run the analyses.")
+
+model1 <- lm(MHLTH_AdjPrev ~ BachelorsOrHigher_Pct, data = model_data)
+model2 <- lm(MHLTH_AdjPrev ~ BachelorsOrHigher_Pct + ACCESS2_AdjPrev, data = model_data)
+
+pca <- prcomp(model_data[, health_vars], center = TRUE, scale. = TRUE)
+model_data$PC1 <- pca$x[, 1]
+model_data$PC2 <- pca$x[, 2]
+
+# Use the same seed and cluster-label mapping as previously
+set.seed(123)
+kmeans_fit <- kmeans(pca$x[, 1:2], centers = 3, nstart = 25)
+model_data$Cluster <- factor(
+  kmeans_fit$cluster,
+  levels = c(1, 3, 2),
+  labels = c("Lower burden", "Intermediate", "Higher burden")
+)
+model_data$StateAbbr <- as.character(model_data$StateAbbr)
+
+outcome_labels <- c(
+  MHLTH_AdjPrev = "Frequent mental distress",
+  DEPRESSION_AdjPrev = "Depression",
+  PHLTH_AdjPrev = "Poor physical health",
+  GHLTH_AdjPrev = "Poor general health"
+)
+
+cor_vars <- c("BachelorsOrHigher_Pct", health_vars)
+cor_matrix <- cor(model_data[, cor_vars], use = "complete.obs")
+cor_labels <- c(
+  "Education", "Mental distress", "Depression", "Physical health",
+  "General health", "No insurance", "Disability"
+)
+dimnames(cor_matrix) <- list(cor_labels, cor_labels)
+cor_long <- as.data.frame(as.table(cor_matrix))
+names(cor_long) <- c("Variable1", "Variable2", "Correlation")
+
+variance_data <- data.frame(
+  Component = paste0("PC", seq_along(pca$sdev)),
+  Variance = (pca$sdev^2 / sum(pca$sdev^2)) * 100
+)
+
+profile_vars <- c("BachelorsOrHigher_Pct", health_vars)
+cluster_profile <- model_data %>%
+  group_by(Cluster) %>%
+  summarise(across(all_of(profile_vars), mean), .groups = "drop") %>%
+  pivot_longer(-Cluster, names_to = "Measure", values_to = "Average prevalence")
+cluster_profile$Measure <- factor(
+  cluster_profile$Measure,
+  levels = profile_vars,
+  labels = c("Education", "Mental distress", "Depression", "Physical health", "General health", "No insurance", "Disability")
+)
+```
+
+# County Health and Education Dashboard
+
+## Project Analysis {.tabset}
+
+### Overview
+
+This project examines whether educational attainment is associated with mental health across U.S. counties. The main question is whether counties with higher levels of bachelor's degree attainment tend to have lower frequent mental distress.
+
+The analysis combines educational attainment estimates from the **2018-2022 American Community Survey** with county health estimates from the **2024 CDC PLACES release**. Frequent mental distress refers to adults reporting that their mental health was not good for at least 14 of the past 30 days.
+
+The project uses three methods developed throughout the semester: **linear regression**, **principal component analysis (PCA)**, and **k-means clustering**. The results show county level patterns and associations and do not establish causation.
+
+**Dataset summary**
+
+```{r overview-stats}
+renderPrint({
+  cat("Counties in the analysis:", format(nrow(model_data), big.mark = ","), "\n")
+  cat("Variables used:", length(core_vars), "(education plus six health measures)\n")
+  cat("Education and mental distress correlation:", round(cor(model_data$BachelorsOrHigher_Pct, model_data$MHLTH_AdjPrev), 3), "\n")
+  cat("Education coefficient in the simple regression:", round(coef(model1)["BachelorsOrHigher_Pct"], 4), "\n")
+  cat("Variance explained by the first two PCA components:", round(sum(variance_data$Variance[1:2]), 2), "%\n")
+})
+```
+
+### Visualizations
+
+The first plot compares educational attainment with a selected county health outcome. Use the controls to change the outcome, filter out counties below an education threshold, and show or hide the linear trend line.
+
+```{r visualization-controls}
+fluidRow(
+  column(4,
+    selectInput(
+      "outcome", "Health outcome",
+      choices = stats::setNames(names(outcome_labels), unname(outcome_labels)),
+      selected = "MHLTH_AdjPrev"
+    )
+  ),
+  column(4,
+    sliderInput("min_education", "Minimum bachelor's attainment (%)", min = 0, max = 100, value = 0, step = 1)
+  ),
+  column(4,
+    checkboxInput("show_line", "Show linear trend line", value = TRUE)
+  )
+)
+```
+
+```{r scatter-plot}
+renderPlot({
+  plot_data <- model_data %>% filter(BachelorsOrHigher_Pct >= input$min_education)
+  validate(need(nrow(plot_data) > 2, "Not enough counties meet this education threshold."))
+
+  p <- ggplot(plot_data, aes(x = BachelorsOrHigher_Pct, y = .data[[input$outcome]])) +
+    geom_point(alpha = 0.55, size = 1.5) +
+    labs(
+      title = paste("Education and", unname(outcome_labels[input$outcome])),
+      x = "Adults age 25+ with a bachelor's degree or higher (%)",
+      y = unname(outcome_labels[input$outcome])
+    ) +
+    theme_minimal()
+
+  if (input$show_line) p <- p + geom_smooth(method = "lm", se = FALSE)
+  p
+})
+```
+
+**Correlation between education and health measures**
+
+```{r correlation-plot}
+ggplot(cor_long, aes(x = Variable1, y = Variable2, fill = Correlation)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(Correlation, 2)), size = 3) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC", limits = c(-1, 1)) +
+  labs(title = "County-Level Correlation Matrix", x = NULL, y = NULL, fill = "Correlation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+```
+
+**PCA: county health profiles**
+
+```{r pca-plot}
+ggplot(model_data, aes(x = PC1, y = PC2, color = Cluster)) +
+  geom_point(alpha = 0.6, size = 1.5) +
+  labs(
+    title = "County Groups Based on the First Two Principal Components",
+    x = "Principal Component 1",
+    y = "Principal Component 2",
+    color = "Health group"
+  ) +
+  theme_minimal()
+```
+
+**Variance explained by each principal component**
+
+```{r pca-variance}
+ggplot(variance_data[1:6, ], aes(x = Component, y = Variance)) +
+  geom_col() +
+  labs(title = "PCA Explained Variance", x = NULL, y = "Variance explained (%)") +
+  theme_minimal()
+```
+
+**Average health outcomes across the three clusters**
+
+```{r cluster-profile}
+ggplot(cluster_profile, aes(x = Measure, y = `Average prevalence`, fill = Cluster)) +
+  geom_col(position = "dodge") +
+  labs(title = "Education and Health Profiles by County Cluster", x = NULL, y = "County average (%)", fill = "Health group") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+**Geographic distribution of the county clusters**
+
+```{r cluster-map, fig.height=7}
+map_data <- model_data %>% transmute(fips = CountyFIPS, Cluster = Cluster)
+usmap::plot_usmap(data = map_data, values = "Cluster", regions = "counties") +
+  scale_fill_manual(
+    values = c("Lower burden" = "#4C9A65", "Intermediate" = "#E6C84F", "Higher burden" = "#C94C4C"),
+    na.value = "grey85"
+  ) +
+  labs(title = "County Health Clusters", fill = "Health group") +
+  theme(legend.position = "right")
+```
+
+### Model Results
+
+The regression models examine the association between bachelor's degree attainment and frequent mental distress. The second model also includes lack of health insurance. Select a model to view its summary.
+
+```{r model-controls}
+selectInput(
+  "model_choice", "Regression model",
+  choices = c(
+    "Education only" = "model1",
+    "Education + lack of health insurance" = "model2"
+  ),
+  selected = "model1"
+)
+```
+
+```{r model-output}
+selected_model <- reactive({
+  if (input$model_choice == "model2") model2 else model1
+})
+
+renderTable({
+  model_summary <- summary(selected_model())
+  coefficients <- as.data.frame(model_summary$coefficients)
+  coefficients$Term <- rownames(coefficients)
+  rownames(coefficients) <- NULL
+  names(coefficients) <- c("Estimate", "Std. error", "t value", "p value", "Term")
+  coefficients <- coefficients[, c("Term", "Estimate", "Std. error", "t value", "p value")]
+  coefficients$Estimate <- round(coefficients$Estimate, 4)
+  coefficients$`Std. error` <- round(coefficients$`Std. error`, 4)
+  coefficients$`t value` <- round(coefficients$`t value`, 3)
+  coefficients$`p value` <- format.pval(coefficients$`p value`, digits = 3, eps = 0.001)
+  coefficients
+}, rownames = FALSE)
+```
+
+```{r model-fit}
+renderTable({
+  fit <- summary(selected_model())
+  data.frame(
+    Measure = c("Observations", "R-squared", "Adjusted R-squared", "Residual standard error"),
+    Result = c(
+      nobs(selected_model()),
+      round(fit$r.squared, 4),
+      round(fit$adj.r.squared, 4),
+      round(fit$sigma, 4)
+    )
+  )
+}, rownames = FALSE)
+```
+
+**Comparison of the two regression models; shows statistical significance of adding lack of health insurance**
+
+```{r model-comparison}
+renderTable({
+  comparison <- anova(model1, model2)
+  data.frame(
+    Measure = c("F statistic", "p value", "Change in R-squared"),
+    Result = c(
+      round(comparison$F[2], 3),
+      format.pval(comparison$`Pr(>F)`[2], digits = 3, eps = 0.001),
+      round(summary(model2)$r.squared - summary(model1)$r.squared, 4)
+    )
+  )
+}, rownames = FALSE)
+```
+
+The original analysis shows a negative association between education and mental distress. In the simple regression, the education coefficient was about **-0.136** and the model explained about **35.6%** of the variation in county mental distress. Adding the lack of health insurance slightly improved model fit, while the education coefficient stayed negative and statistically significant. Keep in mind, however, that these are associations, not evidence that education causes changes in mental health.
+
+### County Data Table
+
+Use the state selector to filter the counties. The table also includes built-in column filters and search. It displays the county-level variables used in the project, along with the health-based cluster.
+
+```{r table-controls}
+state_options <- sort(unique(model_data$StateAbbr))
+selectInput(
+  "state_filter", "State",
+  choices = c("All states" = "ALL", stats::setNames(state_options, state_options)),
+  selected = "ALL"
+)
+sliderInput("rows_to_show", "Rows per page", min = 10, max = 100, value = 25, step = 5)
+```
+
+```{r county-table}
+filtered_table <- reactive({
+  data <- model_data
+  if (input$state_filter != "ALL") {
+    data <- data %>% filter(StateAbbr == input$state_filter)
+  }
+  data %>%
+    transmute(
+      County,
+      State = StateAbbr,
+      FIPS = CountyFIPS,
+      Education = round(BachelorsOrHigher_Pct, 2),
+      `Mental distress` = round(MHLTH_AdjPrev, 2),
+      Depression = round(DEPRESSION_AdjPrev, 2),
+      `Poor physical health` = round(PHLTH_AdjPrev, 2),
+      `Poor general health` = round(GHLTH_AdjPrev, 2),
+      `No health insurance` = round(ACCESS2_AdjPrev, 2),
+      Disability = round(DISABILITY_AdjPrev, 2),
+      Cluster
+    )
+})
+
+DT::renderDT({
+  DT::datatable(
+    filtered_table(),
+    rownames = FALSE,
+    filter = "top",
+    options = list(
+      pageLength = input$rows_to_show,
+      lengthMenu = c(10, 25, 50, 100),
+      scrollX = TRUE
+    )
+  )
+})
+```
